@@ -1,0 +1,118 @@
+# =============================================================================
+# auto-tag — compute the next SemVer from Conventional Commits and push the tag.
+#
+# On a main push, reads the commits since the latest SemVer tag and bumps:
+#   `!` / `BREAKING CHANGE:` -> major, `feat:` -> minor, anything else -> patch.
+# Without any SemVer tag yet the first one is 1.0.0. Skips cleanly when there
+# are no new commits.
+#
+# `release_paths` (space-separated pathspecs, e.g. "templates/") limits
+# releases: no tag unless a commit since the last tag changed one of them.
+# Empty = every commit releases.
+#
+# The token-authenticated tag push starts a tag pipeline in the consumer repo;
+# what runs there stays consumer-side (ci-components publishes a Catalog
+# release object). Tags are bare Catalog SemVer (`1.2.3`).
+#
+# Usage (ci-components itself, the only consumer; .gitlab-ci.yml lists every
+# path that reaches consumers):
+#   include:
+#     - local: /templates/auto-tag/template.yml
+#       inputs:
+#         release_paths: "templates/ .ci/config/ .config/ .editorconfig"
+#
+# Secrets: a write_repository token whose role may CREATE protected release
+# tags, read from Vault kv/ci/<project name>, field release_token (role
+# ci-<project name>). The job must run on a protected branch: Vault refuses any
+# other.
+# =============================================================================
+spec:
+  inputs:
+    job_name:
+      default: "release:tag"
+      description: "Name of the generated job."
+    stage:
+      default: release
+      description: "Stage the job runs in."
+    image:
+      default: "$CI_IMAGE"
+      description: "Image carrying git + bash (defaults to the consumer's $CI_IMAGE variable)."
+    release_paths:
+      default: ""
+      description: 'Space-separated pathspecs; tag only if a commit since the last tag changed one. Empty = any change.'
+    rules:
+      type: array
+      description: "Full rules: array for the job. Default = main push."
+      default:
+        - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+---
+"$[[ inputs.job_name ]]":
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  # Side-effecting (creates the release tag): never cancel mid-flight.
+  interruptible: false
+  # Two main pipelines at once would compute the same next tag, and the second
+  # push would fail.
+  resource_group: auto-tag
+  rules: $[[ inputs.rules ]]
+  id_tokens:
+    VAULT_ID_TOKEN:
+      aud: https://vault.example.com
+  variables:
+    GIT_DEPTH: "0"   # need full history + all tags to compute the next bump
+    VAULT_ADDR: https://vault.example.com:8200
+    RELEASE_PATHS: "$[[ inputs.release_paths ]]"
+  script:
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+    - git config --global user.name "maintainer"
+    - git config --global user.email "maintainer@example.com"
+    - git fetch --tags --force
+    - |
+      VAULT_TOKEN="$(printf '%s' "$VAULT_ID_TOKEN" | vault write -field=token auth/jwt/login role="ci-$CI_PROJECT_NAME" jwt=-)"
+      export VAULT_TOKEN
+      GITLAB_TOKEN="$(vault kv get -mount=kv -field=release_token "ci/$CI_PROJECT_NAME")"
+      export GITLAB_TOKEN
+    - |
+      set -euo pipefail
+      LATEST_TAG=$(git tag -l --sort=-v:refname | grep -E "^[0-9]+\.[0-9]+\.[0-9]+$" | head -n1 || true)
+      if [ -z "$LATEST_TAG" ]; then
+        NEXT="1.0.0"
+        echo "=== no SemVer tag yet; starting at $NEXT ==="
+      else
+        echo "=== latest tag: $LATEST_TAG ==="
+        MSGS=$(git log "$LATEST_TAG..HEAD" --pretty=format:'%s%n%b' || true)
+        if [ -z "$MSGS" ]; then
+          echo "=== no commits since $LATEST_TAG; nothing to tag ==="
+          exit 0
+        fi
+        echo "=== commits since $LATEST_TAG: ==="
+        git log "$LATEST_TAG..HEAD" --oneline
+        if [ -n "$RELEASE_PATHS" ]; then
+          # Word-split on purpose: one pathspec per word.
+          # shellcheck disable=SC2086
+          if [ -z "$(git diff --name-only "$LATEST_TAG" HEAD -- $RELEASE_PATHS)" ]; then
+            echo "=== nothing under $RELEASE_PATHS changed since $LATEST_TAG; no release ==="
+            exit 0
+          fi
+        fi
+        if echo "$MSGS" | grep -qE '^[a-z]+(\([^)]+\))?!:|BREAKING CHANGE:'; then
+          BUMP=major
+        elif echo "$MSGS" | grep -qE '^feat(\([^)]+\))?:'; then
+          BUMP=minor
+        else
+          BUMP=patch
+        fi
+        echo "=== bump type: $BUMP ==="
+        IFS='.' read -r MAJ MIN PAT <<< "$LATEST_TAG"
+        case "$BUMP" in
+          major) MAJ=$((MAJ+1)); MIN=0; PAT=0 ;;
+          minor) MIN=$((MIN+1)); PAT=0 ;;
+          patch) PAT=$((PAT+1)) ;;
+        esac
+        NEXT="${MAJ}.${MIN}.${PAT}"
+      fi
+      echo "=== next tag: $NEXT ==="
+      AUTHED_REMOTE="https://oauth2:${GITLAB_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
+      git tag "$NEXT" -m "$NEXT"
+      git push "$AUTHED_REMOTE" "$NEXT"
+      echo "=== pushed $NEXT — the tag pipeline takes it from here ==="
