@@ -1,0 +1,5 @@
+# Accepted findings of scan:config, the misconfiguration scan of the Dockerfile
+# in this directory. One ID per line, each with a comment saying why.
+
+# No USER: ci-base runs ephemeral CI jobs as root (Dockerfile header).
+DS-0002

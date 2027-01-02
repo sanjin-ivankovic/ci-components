@@ -1,0 +1,62 @@
+---
+# GitLab pipeline schedules for every homelab repo. Applied from a laptop
+# with `make schedules` (shows the difference) and `make schedules-apply`;
+# .ci/scripts/sync_schedules.py talks to GitLab through the operator's glab
+# login. A schedule is matched by project and description, so renaming one
+# here creates a new schedule and leaves the old one for --prune.
+#
+# Jobs match their schedule by description ($CI_PIPELINE_SCHEDULE_DESCRIPTION),
+# so a new name also needs a change of the job's rule. No `variables:` here:
+# the projects let no one set pipeline variables, and GitLab then refuses them
+# on a new schedule (403).
+#
+# Names say what the schedule does, two words or more, with a capital only on
+# the first word and in proper names (test_sync_schedules.py checks this).
+#
+# The mirrors are staggered so they do not all start at once; the image rebuild
+# runs before them.
+timezone: Europe/Berlin
+ref: main
+schedules:
+  # Several passes, not one: Renovate opens an MR on one pass and merges it on a
+  # later one, mostly one MR per repo per pass. They start after the nightly
+  # Proxmox backups (02:30 and 03:00), and at least one must fall inside the
+  # presets' Monday-only window (00:00-06:59), or those updates never open.
+  - project: homelab/renovate
+    description: Dependency updates
+    cron: "0 5-7 * * *"
+  - project: example-org/ci-components
+    description: CI image rebuild
+    cron: "30 03 * * 0"
+  - project: homelab/argo-apps
+    description: GitHub mirror
+    cron: "0 4 * * *"
+  - project: homelab/helm-charts
+    description: GitHub mirror
+    cron: "10 4 * * *"
+  - project: homelab/proxmox-infra
+    description: GitHub mirror
+    cron: "20 4 * * *"
+  - project: example-org/ci-components
+    description: GitHub mirror
+    cron: "30 4 * * *"
+  - project: homelab/renovate
+    description: GitHub mirror
+    cron: "50 4 * * *"
+  - project: homelab/mcp-plugins
+    description: GitHub mirror
+    cron: "0 5 * * *"
+  # Read-only Terraform plans of proxmox-infra; alerts ntfy topic alerts.
+  - project: homelab/proxmox-infra
+    description: Terraform drift
+    cron: "30 5 * * *"
+  # One ntfy message (topic ci) after the last Monday Renovate pass, from the
+  # summary:weekly job of the renovate repo.
+  - project: homelab/renovate
+    description: Weekly summary
+    cron: "0 8 * * 1"
+  # CVEs published after the build of the self-built images in use; the
+  # scan:deployed-images job of proxmox-infra.
+  - project: homelab/proxmox-infra
+    description: Image rescan
+    cron: "40 5 * * 1"
